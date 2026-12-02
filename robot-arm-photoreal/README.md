@@ -6,6 +6,12 @@ A mouse-following robotic arm animation for use as a website hero/background ele
 - **`3dversion.html`** — fully procedural 3D version built with Three.js (no image assets needed).
 - **`css-version-og.html`** — original CSS-based version.
 
+## Previews
+
+| 3D (Three.js) | CSS | Photoreal |
+|---|---|---|
+| ![3D version](screenshots/3d-version.png) | ![CSS version](screenshots/css-version.png) | ![Photoreal version](screenshots/realistic-version.png) |
+
 ## Usage
 
 Open any of the HTML files directly in a browser, or embed the `#arm-stage` div + script into your own page. Move your mouse to make the arm track the cursor; click to open/close the gripper.

@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot arm · 3D</title>
+<style>
+  html,body{margin:0;height:100%;background:#fff;overflow:hidden}
+  /* Put this container behind/around your hero content. Change z-index as needed. */
+  #arm-stage{position:fixed;inset:0;z-index:1;pointer-events:none}
+  #arm-stage canvas{display:block;width:100%;height:100%;
+    }
+</style>
+</head>
+<body>
+<div id="arm-stage"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+/* ---------- CONFIG (tweak to fit your hero) ---------- */
+const CFG = {
+  x: 0.22,        // shoulder horizontal position (0 = left, 1 = right)
+  y: 0.07,        // shoulder vertical position from top (fraction of height)
+  size: 1.0,      // overall arm scale
+  follow: 0.09,   // mouse smoothing (lower = lazier)
+  idle: true      // gentle motion when mouse is still
+};
+const L1 = 300, L2 = 380;
+
+const stage = document.getElementById('arm-stage');
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.outputEncoding = THREE.sRGBEncoding;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+stage.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(16, 1, 10, 20000);
+
+/* ---------- studio environment for reflections ---------- */
+(function(){
+  const env = new THREE.Scene();
+  const room = new THREE.Mesh(new THREE.BoxGeometry(40,40,40),
+    new THREE.MeshBasicMaterial({color:0x18191c, side:THREE.BackSide}));
+  env.add(room);
+  function box(w,h,x,y,z,i){
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w,h), new THREE.MeshBasicMaterial({side:THREE.DoubleSide}));
+    m.material.color.setScalar(i); m.position.set(x,y,z); m.lookAt(0,0,0); env.add(m);
+  }
+  box(14,10,-10,14,12,9);   // key softbox, upper-left front
+  box(4,22,16,2,6,6);       // right strip
+  box(18,3,0,18,-4,5);      // top strip
+  box(6,12,-16,-4,2,2.5);   // left fill
+  box(30,6,0,-18,0,1.2);    // floor bounce
+  box(8,8,12,-10,10,3.5);   // low right kicker
+  const pm = new THREE.PMREMGenerator(renderer);
+  scene.environment = pm.fromScene(env, 0.02).texture;
+})();
+scene.add(new THREE.HemisphereLight(0xffffff, 0x222222, 0.35));
+const key = new THREE.DirectionalLight(0xffffff, 1.2); key.position.set(-400,600,900); key.castShadow = true;
+key.shadow.mapSize.set(2048,2048); key.shadow.bias = -0.0004; key.shadow.normalBias = 1.5; key.shadow.radius = 5;
+Object.assign(key.shadow.camera,{left:-1300,right:1300,top:1300,bottom:-1300,near:100,far:3500});
+scene.add(key);
+const catcher = new THREE.Mesh(new THREE.PlaneGeometry(8000,8000), new THREE.ShadowMaterial({opacity:.17}));
+catcher.position.z = -150; catcher.receiveShadow = true; scene.add(catcher);
+
+/* ---------- procedural textures ---------- */
+function canvasTex(w,h,draw){
+  const c=document.createElement('canvas'); c.width=w; c.height=h; draw(c.getContext('2d'),w,h);
+  const t=new THREE.CanvasTexture(c); t.wrapS=t.wrapT=THREE.RepeatWrapping; t.anisotropy=8; return t;
+}
+const rnd=Math.random;
+// brushed / machined grain
+const grain = canvasTex(512,512,(g,w,h)=>{
+  g.fillStyle='#808080'; g.fillRect(0,0,w,h);
+  for(let i=0;i<7000;i++){
+    const v=90+rnd()*100|0; g.strokeStyle='rgba('+v+','+v+','+v+','+(.06+rnd()*.14)+')';
+    g.lineWidth=.5+rnd()*1.2; const y=rnd()*h,x=rnd()*w,l=30+rnd()*260;
+    g.beginPath(); g.moveTo(x,y); g.lineTo(x+l,y+(rnd()-.5)*1.5); g.stroke();
+  }
+  const d=g.getImageData(0,0,w,h);
+  for(let i=0;i<d.data.length;i+=4){const n=(rnd()-.5)*28; d.data[i]+=n;d.data[i+1]+=n;d.data[i+2]+=n;}
+  g.putImageData(d,0,0);
+});
+// fine powder-coat orange-peel noise
+const peel = canvasTex(256,256,(g,w,h)=>{
+  const d=g.createImageData(w,h);
+  for(let i=0;i<d.data.length;i+=4){const v=128+(rnd()-.5)*90;d.data[i]=d.data[i+1]=d.data[i+2]=v;d.data[i+3]=255;}
+  g.putImageData(d,0,0);
+});
+function tx(t,rx,ry){const c=t.clone(); c.needsUpdate=true; c.repeat.set(rx,ry); return c;}
+const gBody=tx(grain,1/220,1/220), gCyl=tx(grain,4,1.5), pCyl=tx(peel,5,2), pBody=tx(peel,1/40,1/40);
+function paint(col,opts){return new THREE.MeshPhysicalMaterial(Object.assign({color:col,metalness:.55,roughness:.42,
+  clearcoat:.7,clearcoatRoughness:.22,envMapIntensity:1.35},opts));}
+
+/* ---------- materials ---------- */
+const blk  = paint(0x16171a,{bumpMap:pBody,bumpScale:.35,roughnessMap:gBody});          // anodised body
+const blkC = paint(0x16171a,{bumpMap:gCyl,bumpScale:1.2,roughnessMap:gCyl,metalness:.8,roughness:.6,clearcoat:.3}); // turned joints
+const blk2 = paint(0x08090a,{metalness:.35,roughness:.65,clearcoat:.1,bumpMap:pBody,bumpScale:.5});
+const matte= paint(0x25262a,{metalness:.25,roughness:.75,clearcoat:0,bumpMap:pCyl,bumpScale:.6});
+const rubber=new THREE.MeshStandardMaterial({color:0x0b0b0c,roughness:.95,metalness:0,bumpMap:pCyl,bumpScale:1.2});
+const org  = new THREE.MeshPhysicalMaterial({color:0xff7a12,emissive:0xff5200,emissiveIntensity:1.1,metalness:.4,roughness:.3,clearcoat:1,clearcoatRoughness:.1});
+const slv  = new THREE.MeshStandardMaterial({color:0xcfd3d8,metalness:1,roughness:.22,bumpMap:gCyl,bumpScale:.4});
+const hz   = new THREE.MeshStandardMaterial({color:0xb2b6bb,metalness:.15,roughness:.55,bumpMap:pCyl,bumpScale:.5});
+const labelTex = canvasTex(256,72,(g,w,h)=>{
+  g.fillStyle='#d9dcdf'; g.fillRect(0,0,w,h); g.fillStyle='#111';
+  g.font='bold 26px Arial'; g.fillText('AX-07  6DOF',12,32);
+  g.font='16px Arial'; g.fillText('PAYLOAD 4.2 KG   SN 0031-27',12,58);
+  for(let i=0;i<7;i++){g.fillStyle=i%2?'#111':'#ff7a12'; g.fillRect(180+i*10,8,6,18);}
+}); labelTex.wrapS=labelTex.wrapT=THREE.ClampToEdgeWrapping; labelTex.encoding=THREE.sRGBEncoding;
+const labelMat=new THREE.MeshStandardMaterial({map:labelTex,roughness:.5,metalness:.1});
+
+/* ---------- helpers ---------- */
+const BT = 3;
+function rrect(x0,x1,y0,y1,r){
+  const s = new THREE.Shape();
+  s.moveTo(x0+r,y0); s.lineTo(x1-r,y0); s.quadraticCurveTo(x1,y0,x1,y0+r);
+  s.lineTo(x1,y1-r); s.quadraticCurveTo(x1,y1,x1-r,y1);
+  s.lineTo(x0+r,y1); s.quadraticCurveTo(x0,y1,x0,y1-r);
+  s.lineTo(x0,y0+r); s.quadraticCurveTo(x0,y0,x0+r,y0); return s;
+}
+function ext(shape,d,bt,bs){
+  const g = new THREE.ExtrudeGeometry(shape,{depth:d,bevelEnabled:true,bevelThickness:bt,bevelSize:bs,bevelSegments:4,curveSegments:10});
+  g.translate(0,0,-d/2); return g;
+}
+function add(parent,geo,mat,x,y,z,rz){
+  const m = new THREE.Mesh(geo,mat); m.position.set(x||0,y||0,z||0); if(rz) m.rotation.z = rz;
+  parent.add(m); return m;
+}
+function cylZ(r,d,seg){ const g = new THREE.CylinderGeometry(r,r,d,seg||48); g.rotateX(Math.PI/2); return g; }
+function screw(p,x,y,z){
+  add(p,cylZ(7.2,1.2,24),blk2,x,y,z-.4);
+  add(p,cylZ(5.6,3,24),slv,x,y,z+.6);
+  const h=new THREE.CylinderGeometry(2.3,2.3,1.6,6); h.rotateX(Math.PI/2);
+  add(p,h,blk2,x,y,z+2.1);
+}
+function f0(D){return D/2+30}
+function joint(p,R,D,ringR,x,y){
+  const g = new THREE.Group(); g.position.set(x,y,0); p.add(g);
+  add(g,cylZ(R,D),blkC);
+  add(g,cylZ(R*.93,D+4),blk2);
+  const gl=new THREE.PointLight(0xff6a00,1.4,300,2); gl.position.set(0,0,f0(D)); g.add(gl);
+  // knurled bezel lines
+  for(let i=0;i<36;i++){const a=i/36*Math.PI*2; add(g,new THREE.BoxGeometry(2,5,D*.5),blk2,Math.cos(a)*R*.99,Math.sin(a)*R*.99,0,a);}
+  const f = D/2+2.5;
+  add(g,new THREE.TorusGeometry(ringR,3.2,16,72),org,0,0,f);
+  add(g,cylZ(ringR-6,2.5),blk,0,0,f);
+  add(g,cylZ(ringR*.42,6),matte,0,0,f+2);
+  add(g,cylZ(ringR*.26,3),blk2,0,0,f+5);
+  return g;
+}
+
+/* ---------- build arm ---------- */
+const root = new THREE.Group(); scene.add(root);
+
+// mount column (goes off the top of the screen)
+const col = add(root,new THREE.CylinderGeometry(46,46,900,48),blk,0,450,-8);
+add(root,new THREE.CylinderGeometry(50,50,18,48),blk2,0,40,-8);
+
+// upper arm
+const upper = new THREE.Group(); root.add(upper);
+const UH=92, UD=84;
+add(upper,ext(rrect(0,L1,-UH/2,UH/2,26),UD,BT,BT),blk,0,0,0);
+const uf = UD/2+BT+0.6;
+for(let i=0;i<3;i++) add(upper,new THREE.BoxGeometry(9,46,1),hz,95+i*24,12,uf-.2,-0.62);
+add(upper,cylZ(15,2,40),blk2,L1*.52,-2,uf);
+add(upper,new THREE.TorusGeometry(15,1.2,8,40),matte,L1*.52,-2,uf+.8);
+[[-40,18,0.9],[ 40,20,-0.5]].forEach(()=>{});
+const slots=[[165,26,.95],[236,12,-.2],[205,-22,-.9],[150,-14,.2]];
+slots.forEach(s=>add(upper,new THREE.BoxGeometry(24,5,1.2),blk2,s[0]+10,s[1],uf,s[2]));
+screw(upper,125,-30,uf); screw(upper,246,34,uf); screw(upper,262,-26,uf); screw(upper,90,-34,uf);
+add(upper,new THREE.BoxGeometry(1.6,UH-6,1.4),blk2,62,0,uf);
+add(upper,new THREE.BoxGeometry(L1-150,1.4,1.4),blk2,L1/2+30,UH/2-12,uf);
+add(upper,new THREE.BoxGeometry(L1-150,1.4,1.4),blk2,L1/2+30,-UH/2+12,uf);
+joint(upper,56,UD+22,40,0,0);                 // shoulder
+
+// forearm
+const fore = new THREE.Group(); upper.add(fore); fore.position.set(L1,0,0);
+const FH=104, FD=86;
+add(fore,ext(rrect(0,L2,-FH/2,FH/2,30),FD,BT,BT),blk,0,0,0);
+const ff = FD/2+BT+0.6;
+const panel = new THREE.Shape();
+panel.moveTo(52,-34);panel.lineTo(146,-34);panel.lineTo(160,-20);panel.lineTo(160,16);
+panel.lineTo(142,36);panel.lineTo(66,36);panel.lineTo(52,22);panel.closePath();
+add(fore,ext(panel,1.5,1,1),blk2,0,0,ff-1);
+screw(fore,70,40,ff); screw(fore,175,-4,ff); screw(fore,100,-44,ff); screw(fore,300,-12,ff);
+const vent = new THREE.Group(); vent.position.set(240,6,ff); vent.rotation.z = Math.PI/4; fore.add(vent);
+add(vent,new THREE.BoxGeometry(46,46,1.5),blk2,0,0,0);
+for(let i=-4;i<=4;i++) add(vent,new THREE.BoxGeometry(40,2.4,1.2),matte,0,i*4.6,1);
+add(fore,new THREE.BoxGeometry(1.6,FH-6,1.4),blk2,48,0,ff);
+add(fore,new THREE.BoxGeometry(1.6,FH-6,1.4),blk2,L2-70,0,ff);
+add(fore,new THREE.PlaneGeometry(62,17.5),labelMat,282,-36,ff+.2);
+joint(fore,60,FD+24,42,0,0);                  // elbow
+joint(fore,46,FD+14,32,L2,0);                 // wrist
+
+// wrist bracket + claw
+const claw = new THREE.Group(); claw.position.set(L2,0,0); fore.add(claw);
+const br = new THREE.Shape();
+br.moveTo(0,-40);br.lineTo(70,-52);br.quadraticCurveTo(84,-52,84,-38);br.lineTo(84,38);
+br.quadraticCurveTo(84,52,70,52);br.lineTo(0,40);br.closePath();
+add(claw,ext(br,50,BT,BT),blk,8,0,0);
+screw(claw,58,0,31); screw(claw,38,-24,31);
+const fingers = [];
+[1,-1].forEach(sgn=>{
+  const g = new THREE.Group(); g.position.set(94,sgn*50,0); claw.add(g);
+  add(g,cylZ(17,40),blk);
+  add(g,cylZ(11,44),blk2);
+  const s = new THREE.Shape();
+  s.moveTo(6,-16);s.lineTo(30,-24);s.lineTo(122,-9);s.quadraticCurveTo(130,0,122,9);
+  s.lineTo(30,24);s.lineTo(6,16);s.closePath();
+  const f = new THREE.Group(); g.add(f);
+  add(f,ext(s,28,BT,BT),blk,0,0,0);
+  add(f,new THREE.BoxGeometry(84,12,2.5),rubber,64,0,16);
+for(let i=0;i<9;i++) add(f,new THREE.BoxGeometry(2.2,12,3.4),rubber,30+i*8.5,0,16);
+add(f,new THREE.BoxGeometry(10,12,3),slv,116,0,15);
+  fingers.push({g,f,sgn});
+});
+
+root.traverse(o=>{if(o.isMesh){o.castShadow=true;o.receiveShadow=true;}});
+
+/* ---------- inverse kinematics ---------- */
+const target = new THREE.Vector2(260,-600);   // local px, y-up
+const goal   = target.clone();
+let lastMove = 0, grip = 0, gripT = 0;
+
+function solve(t){
+  const c = Math.min(Math.max(t.length(), Math.abs(L1-L2)+8), L1+L2-1);
+  const ang = Math.atan2(t.y,t.x);
+  const a = Math.acos(THREE.MathUtils.clamp((L1*L1+c*c-L2*L2)/(2*L1*c),-1,1));
+  const th1 = ang - a;
+  const ex = Math.cos(th1)*L1, ey = Math.sin(th1)*L1;
+  const th2 = Math.atan2(t.y-ey, t.x-ex);
+  upper.rotation.z = th1;
+  fore.rotation.z  = th2 - th1;
+}
+
+/* ---------- layout / input ---------- */
+let W=1,H=1,S=1;
+function resize(){
+  W = stage.clientWidth; H = stage.clientHeight;
+  renderer.setSize(W,H,false);
+  camera.aspect = W/H; camera.updateProjectionMatrix();
+  camera.position.z = (H/2)/Math.tan(THREE.MathUtils.degToRad(camera.fov/2));
+  S = (H/1000)*CFG.size;
+  root.scale.setScalar(S);
+  root.position.set(W*CFG.x - W/2, H/2 - H*CFG.y, 0);
+}
+addEventListener('resize',resize); resize();
+
+addEventListener('pointermove',e=>{
+  goal.set((e.clientX - W/2 - root.position.x)/S, (H/2 - e.clientY - root.position.y)/S);
+  lastMove = performance.now();
+});
+addEventListener('pointerdown',()=>{gripT=1});
+addEventListener('pointerup',()=>{gripT=0});
+
+/* ---------- loop ---------- */
+function tick(now){
+  const t = now/1000;
+  if(CFG.idle && now-lastMove>2500){
+    goal.set(250+Math.sin(t*.7)*80, -560+Math.cos(t*.5)*60);
+  }
+  target.lerp(goal,CFG.follow);
+  solve(target);
+  grip += (gripT-grip)*.18;
+  fingers.forEach(o=>{
+    const open = 0.52, shut = -0.36;
+    o.f.rotation.z = o.sgn*(open+(shut-open)*grip);
+  });
+  // slight hover-sway in depth for realism
+  root.rotation.y = Math.sin(t*.4)*0.05;
+  renderer.render(scene,camera);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>

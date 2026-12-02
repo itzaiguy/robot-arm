@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot arm · photoreal</title>
+<style>
+  html,body{margin:0;height:100%;background:#fff;overflow:hidden}
+  /* Put this container behind/around your hero content. Change z-index as needed. */
+  #arm-stage{position:fixed;inset:0;z-index:1;pointer-events:none}
+  #arm-stage canvas{display:block;width:100%;height:100%;
+    filter:drop-shadow(38px 46px 34px rgba(0,0,0,.20))}
+</style>
+</head>
+<body>
+<div id="arm-stage"><canvas id="arm"></canvas></div>
+
+<script>
+(function(){
+/* ---------- CONFIG (tweak to fit your hero) ---------- */
+const CFG = {
+  x: 0.62,        // shoulder horizontal position (0 = left, 1 = right)
+  y: 0.06,        // shoulder vertical position from top (fraction of height)
+  size: 1.0,      // overall arm scale
+  follow: 0.09,   // mouse smoothing (lower = lazier)
+  idle: true,     // gentle motion when mouse is still
+  bend: -1,       // elbow side: -1 = bends left (like the reference), 1 = bends right
+  grip: {f1: 0.45, f2: -0.30},  // finger closing angle (radians) on click
+  path: 'arm/'    // folder holding the layer PNGs
+};
+
+/* ---------- rig data measured from the reference photo (source px, 1208x1302) ---------- */
+const SH={x:628,y:105}, EL={x:200,y:443}, WR={x:637,y:918};
+const F1={x:795,y:935}, F2={x:650,y:1060};
+const L1=Math.hypot(SH.x-EL.x,SH.y-EL.y), L2=Math.hypot(WR.x-EL.x,WR.y-EL.y);
+const REST1=Math.atan2(EL.y-SH.y,EL.x-SH.x), REST2=Math.atan2(WR.y-EL.y,WR.x-EL.x);
+const LAYERS = {            // name: [x, y] top-left of each layer inside the source photo
+  upper:[116,32], fore:[116,362], finger1:[778,912], finger2:[613,1042],
+  capS:[540,0], capE:[116,359], capW:[579,860]
+};
+
+const canvas=document.getElementById('arm'), ctx=canvas.getContext('2d');
+const img={}; let loaded=0; const names=Object.keys(LAYERS);
+names.forEach(n=>{const i=new Image(); i.decoding='async'; i.onload=()=>{if(++loaded===names.length) start();}; i.src=CFG.path+n+'.png'; img[n]=i;});
+
+let W=1,H=1,S=1,DPR=1,rx=0,ry=0;
+function resize(){
+  DPR=Math.min(devicePixelRatio||1,2);
+  W=innerWidth; H=innerHeight;
+  canvas.width=W*DPR; canvas.height=H*DPR;
+  S=(H/1700)*CFG.size;
+  rx=W*CFG.x; ry=H*CFG.y;
+}
+addEventListener('resize',resize); resize();
+
+const REST_T={x:WR.x-SH.x,y:WR.y-SH.y};
+const target={...REST_T}, goal={...REST_T};
+let lastMove=0, grip=0, gripT=0;
+addEventListener('pointermove',e=>{goal.x=(e.clientX-rx)/S; goal.y=(e.clientY-ry)/S; lastMove=performance.now();});
+addEventListener('pointerdown',()=>{gripT=1});
+addEventListener('pointerup',()=>{gripT=0});
+
+/* draw a layer so that its source-photo pivot (px,py) sits at the current origin */
+function put(n,px,py){ctx.drawImage(img[n],LAYERS[n][0]-px,LAYERS[n][1]-py);}
+
+function frame(now){
+  const t=now/1000;
+  if(CFG.idle && now-lastMove>2500){
+    goal.x=REST_T.x+Math.sin(t*.7)*110; goal.y=REST_T.y+Math.cos(t*.5)*70;
+  }
+  target.x+=(goal.x-target.x)*CFG.follow; target.y+=(goal.y-target.y)*CFG.follow;
+  grip+=(gripT-grip)*.18;
+
+  /* inverse kinematics (screen coords, y down) */
+  const d=Math.min(Math.max(Math.hypot(target.x,target.y),Math.abs(L1-L2)+8),L1+L2-1);
+  const ang=Math.atan2(target.y,target.x);
+  const a=Math.acos(Math.min(1,Math.max(-1,(L1*L1+d*d-L2*L2)/(2*L1*d))));
+  const th1=ang-CFG.bend*a;
+  const ex=Math.cos(th1)*L1, ey=Math.sin(th1)*L1;
+  const th2=Math.atan2(Math.sin(ang)*d-ey, Math.cos(ang)*d-ex);
+  const wx=ex+Math.cos(th2)*L2, wy=ey+Math.sin(th2)*L2;
+
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.clearRect(0,0,W,H);
+  ctx.imageSmoothingEnabled=true; ctx.imageSmoothingQuality='high';
+  ctx.translate(rx,ry); ctx.scale(S,S);
+
+  /* mount column: stretch the top pixel row of the cap upward off-screen */
+  ctx.save();
+  const cs=img.capS, cx=LAYERS.capS[0]-SH.x, cy=LAYERS.capS[1]-SH.y;
+  ctx.drawImage(cs,0,1,cs.width,1,cx,cy-4000,cs.width,4000);
+  ctx.restore();
+
+  /* upper arm */
+  ctx.save(); ctx.rotate(th1-REST1); put('upper',SH.x,SH.y); ctx.restore();
+
+  /* forearm + claw base + fingers */
+  ctx.save(); ctx.translate(ex,ey); ctx.rotate(th2-REST2);
+  put('fore',EL.x,EL.y);
+  ctx.save(); ctx.translate(F1.x-EL.x,F1.y-EL.y); ctx.rotate(grip*CFG.grip.f1); put('finger1',F1.x,F1.y); ctx.restore();
+  ctx.save(); ctx.translate(F2.x-EL.x,F2.y-EL.y); ctx.rotate(grip*CFG.grip.f2); put('finger2',F2.x,F2.y); ctx.restore();
+  ctx.restore();
+
+  /* joint caps (stay upright, ride on the joints) */
+  put('capS',SH.x,SH.y);
+  ctx.save(); ctx.translate(ex,ey); put('capE',EL.x,EL.y); ctx.restore();
+  ctx.save(); ctx.translate(wx,wy); put('capW',WR.x,WR.y); ctx.restore();
+
+  requestAnimationFrame(frame);
+}
+function start(){requestAnimationFrame(frame);}
+})();
+</script>
+</body>
+</html>
